@@ -123,6 +123,14 @@ class ProjectResponse(BaseModel):
     created_at: str
 
 
+class TemplateInfoResponse(BaseModel):
+    template_type: str
+    label: str
+    master_project_ids: List[str] = []
+    master_project_names: List[str] = []
+    doc_count: int = 0
+
+
 # ----------------- Health & Telemetry Schemas -----------------
 
 class HealthResponse(BaseModel):
@@ -151,3 +159,20 @@ class DocumentStatusResponse(BaseModel):
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
     stages: List[Dict[str, Any]] = []
+
+
+class BatchDocumentItemResponse(BaseModel):
+    filename: str
+    status: str  # "accepted" or "rejected"
+    error: Optional[str] = None
+    document_id: Optional[str] = None
+
+
+class BatchDocumentUploadResponse(BaseModel):
+    message: str
+    project_id: str
+    total_files: int
+    accepted_files: int
+    rejected_files: int
+    files: List[BatchDocumentItemResponse]
+

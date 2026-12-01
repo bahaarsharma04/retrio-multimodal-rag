@@ -133,26 +133,29 @@ def summarize_chunk_content(
 def summarize_chunks(
     chunks: List[Dict[str, Any]],
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    max_workers: int = 4,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Processes all chunks and enriches tables and images with AI summaries.
+    Processes all chunks and enriches tables and images with AI summaries in parallel.
     
     Why: Embedding natural language summaries of tables/images dramatically increases
     retrieval accuracy during dense vector search, while preserving the raw table/image
-    for generation.
-    
-    Args:
-        chunks: List of chunk dictionaries from the chunker.
-        progress_callback: Optional callback(current, total) to report live UI progress.
-        
-    Returns:
-        enriched_chunks: Chunks with 'summary' and 'indexed_text' populated.
-        stats: Aggregated summarization stats matching the UI tab.
+    for generation. Parallelizing LLM calls prevents sequential network wait bottlenecks.
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     total = len(chunks)
-    enriched_chunks = []
-    llm = get_llm_client()
-    
+    if total == 0:
+        return [], {
+            "total_chunks": 0,
+            "processed_chunks": 0,
+            "tables_summarized": 0,
+            "images_summarized": 0,
+            "llm_used": "None",
+        }
+
+    enriched_chunks: List[Optional[Dict[str, Any]]] = [None] * total
+    multimodal_indices: List[int] = []
     tables_count = 0
     images_count = 0
 
@@ -160,33 +163,75 @@ def summarize_chunks(
         c = dict(chunk)
         chunk_type = c.get("type", "text")
         raw_content = c.get("content", "")
-
-        if chunk_type in ["table", "image"]:
-            img_p = c.get("image_path") or c.get("metadata", {}).get("image_path")
-            cap = c.get("caption") or c.get("metadata", {}).get("caption")
-            summary = summarize_chunk_content(
-                content=raw_content,
-                chunk_type=chunk_type,
-                llm=llm,
-                image_path=img_p,
-                caption=cap,
-            )
-            c["summary"] = summary
-            # For multi-vector indexing: index the summary alongside content for optimal retrieval
-            c["indexed_text"] = f"{summary}\n\nRaw {chunk_type.title()} Content:\n{raw_content}"
+        if chunk_type in ("table", "image"):
+            multimodal_indices.append(idx)
             if chunk_type == "table":
                 tables_count += 1
             else:
                 images_count += 1
         else:
-            # For narrative text, content is already optimal prose
             c["summary"] = None
             c["indexed_text"] = raw_content
+        enriched_chunks[idx] = c
 
-        enriched_chunks.append(c)
+    completed = total - len(multimodal_indices)
+    if progress_callback and completed > 0:
+        progress_callback(completed, total)
 
-        if progress_callback:
-            progress_callback(idx + 1, total)
+    # Fast path: zero tables/images -> skip LLM client initialization entirely
+    if not multimodal_indices:
+        stats = {
+            "total_chunks": total,
+            "processed_chunks": total,
+            "tables_summarized": 0,
+            "images_summarized": 0,
+            "llm_used": "Skipped (text-only document)",
+        }
+        return enriched_chunks, stats  # type: ignore[return-value]
+
+    llm = get_llm_client()
+
+    def _summarize_at(idx: int) -> Tuple[int, str]:
+        c = enriched_chunks[idx]
+        assert c is not None
+        chunk_type = c.get("type", "text")
+        raw_content = c.get("content", "")
+        img_p = c.get("image_path") or c.get("metadata", {}).get("image_path")
+        cap = c.get("caption") or c.get("metadata", {}).get("caption")
+        summary = summarize_chunk_content(
+            content=raw_content,
+            chunk_type=chunk_type,
+            llm=llm,
+            image_path=img_p,
+            caption=cap,
+        )
+        return idx, summary
+
+    if llm and max_workers > 1 and len(multimodal_indices) > 1:
+        worker_count = min(max_workers, len(multimodal_indices))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(_summarize_at, idx) for idx in multimodal_indices]
+            for future in as_completed(futures):
+                idx, summary = future.result()
+                c = enriched_chunks[idx]
+                assert c is not None
+                ctype = c.get("type", "text")
+                c["summary"] = summary
+                c["indexed_text"] = f"{summary}\n\nRaw {ctype.title()} Content:\n{c.get('content', '')}"
+                completed += 1
+                if progress_callback:
+                    progress_callback(completed, total)
+    else:
+        for idx in multimodal_indices:
+            _, summary = _summarize_at(idx)
+            c = enriched_chunks[idx]
+            assert c is not None
+            ctype = c.get("type", "text")
+            c["summary"] = summary
+            c["indexed_text"] = f"{summary}\n\nRaw {ctype.title()} Content:\n{c.get('content', '')}"
+            completed += 1
+            if progress_callback:
+                progress_callback(completed, total)
 
     stats = {
         "total_chunks": total,
@@ -196,4 +241,4 @@ def summarize_chunks(
         "llm_used": DEFAULT_LLM_MODEL if llm else "Rule-based fallback (No OpenAI Key)",
     }
 
-    return enriched_chunks, stats
+    return enriched_chunks, stats  # type: ignore[return-value]

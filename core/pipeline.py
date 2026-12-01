@@ -153,6 +153,8 @@ def _execute_pipeline_stages(
                 status="completed",
                 user_id=user_id,
             )
+            if progress_callback:
+                progress_callback("Completed (Unchanged)", 4, 4)
             return result
 
     if restart:
@@ -211,16 +213,16 @@ def _execute_pipeline_stages(
     if not chunks:
         raise ValueError(f"No valid chunks parsed from {filename}; existing vectors preserved")
 
-    # ----------------- Stage 3: Summarisation -----------------
+    # ----------------- Stage 3: AI Summarisation -----------------
     if "summarisation" in cached_stages:
         if progress_callback:
-            progress_callback("Summarisation (restored from checkpoint)", 3, 4)
+            progress_callback("AI Summarisation (restored from checkpoint)", 3, 4)
         enriched_chunks = cached_stages["summarisation"]["enriched_chunks"]
         summarizer_stats = cached_stages["summarisation"]["stats"]
         ingest_logger.info(f"Stage 3: Summarisation restored from checkpoint for '{filename}'")
     else:
         if progress_callback:
-            progress_callback("Summarisation", 3, 4)
+            progress_callback("AI Summarisation", 3, 4)
         with log_timed_block(ingest_logger, f"Stage 3 Summarisation: '{filename}'", {"total_chunks": len(chunks)}):
             enriched_chunks, summarizer_stats = summarize_chunks(chunks)
             save_document_checkpoint(project_id, filename, "summarisation", {
@@ -662,3 +664,151 @@ def reconcile_project_documents(project_id: str) -> Dict[str, Any]:
         "active_disk_files": list(disk_files.values()),
         "purged_ghosts": purged_ghosts,
     }
+
+
+def run_batch_ingestion(
+    project_id: str,
+    file_paths: List[Path],
+    max_workers: int = 3,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    restart: bool = True,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Executes concurrent/parallel ingestion across multiple files using a ThreadPoolExecutor.
+    - Limits concurrency to max_workers (default 3) to avoid OpenAI API rate limits.
+    - Forwards live per-document 4-stage status updates (Partitioning, Chunking, AI Summarisation, Vectorization)
+      via progress_callback({"event": "stage_update", "current_file": ..., "stage": ..., "step": 1..4}).
+    - Captures per-file success/failure without aborting remaining files.
+    - Invalidates project BM25 cache ONCE after all files finish.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    t_start = time.perf_counter()
+    total_files = len(file_paths)
+    results = []
+    completed_count = 0
+    state_lock = threading.Lock()
+
+    ingest_logger.info(
+        f"BATCH_START | Project: {project_id} | Total Files: {total_files} | Workers: {max_workers}"
+    )
+
+    def _process_single(path: Path) -> Dict[str, Any]:
+        p = Path(path)
+        f_start = time.perf_counter()
+
+        def _on_stage(stage_name: str, step: int, total_steps: int):
+            if progress_callback:
+                with state_lock:
+                    cur_completed = completed_count
+                progress_callback({
+                    "event": "stage_update",
+                    "completed": cur_completed,
+                    "total": total_files,
+                    "current_file": p.name,
+                    "stage": stage_name,
+                    "step": step,
+                    "total_steps": total_steps,
+                    "status": "processing",
+                })
+
+        try:
+            res = run_ingestion_pipeline(
+                project_id=project_id,
+                file_path=p,
+                progress_callback=_on_stage,
+                restart=restart,
+                user_id=user_id,
+            )
+            elapsed = round(time.perf_counter() - f_start, 2)
+            view_chunks = res.get("stages", {}).get("view_chunks", {}).get("total_chunks", 0)
+            return {
+                "filename": p.name,
+                "status": res.get("status", "completed"),
+                "total_chunks": view_chunks,
+                "duration_seconds": elapsed,
+                "error": None,
+            }
+        except Exception as e:
+            elapsed = round(time.perf_counter() - f_start, 2)
+            ingest_logger.error(f"Batch ingestion failed for file '{p.name}': {e}", exc_info=True)
+            return {
+                "filename": p.name,
+                "status": "failed",
+                "total_chunks": 0,
+                "duration_seconds": elapsed,
+                "error": str(e),
+            }
+
+    # If only 1 file or max_workers <= 1, run sequentially to avoid thread overhead
+    if max_workers <= 1 or total_files <= 1:
+        for idx, fpath in enumerate(file_paths, 1):
+            if progress_callback:
+                progress_callback({
+                    "event": "file_start",
+                    "completed": completed_count,
+                    "total": total_files,
+                    "current_file": Path(fpath).name,
+                    "status": "processing",
+                })
+            item_result = _process_single(fpath)
+            results.append(item_result)
+            with state_lock:
+                completed_count += 1
+                cur_comp = completed_count
+            if progress_callback:
+                progress_callback({
+                    "event": "file_complete",
+                    "completed": cur_comp,
+                    "total": total_files,
+                    "current_file": Path(fpath).name,
+                    "status": item_result["status"],
+                    "result": item_result,
+                })
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_file = {executor.submit(_process_single, fpath): fpath for fpath in file_paths}
+            for future in as_completed(future_to_file):
+                item_result = future.result()
+                results.append(item_result)
+                with state_lock:
+                    completed_count += 1
+                    cur_comp = completed_count
+                if progress_callback:
+                    progress_callback({
+                        "event": "file_complete",
+                        "completed": cur_comp,
+                        "total": total_files,
+                        "current_file": item_result["filename"],
+                        "status": item_result["status"],
+                        "result": item_result,
+                    })
+
+    # Invalidate project BM25 cache once after all files are ingested
+    try:
+        from core.retriever import invalidate_bm25_cache
+        invalidate_bm25_cache(project_id)
+        ingest_logger.info(f"Invalidated project BM25 cache after batch ingestion for Project {project_id}")
+    except Exception as e:
+        ingest_logger.warning(f"Could not invalidate BM25 cache: {e}")
+
+    total_duration = round(time.perf_counter() - t_start, 2)
+    successful = [r for r in results if r["status"] in ("completed", "skipped_unchanged")]
+    failed = [r for r in results if r["status"] == "failed"]
+
+    batch_summary = {
+        "project_id": project_id,
+        "total_files": total_files,
+        "successful_count": len(successful),
+        "failed_count": len(failed),
+        "duration_seconds": total_duration,
+        "results": results,
+    }
+
+    ingest_logger.info(
+        f"BATCH_COMPLETE | Project: {project_id} | Ingested: {len(successful)}/{total_files} | "
+        f"Failed: {len(failed)} | Duration: {total_duration}s"
+    )
+    return batch_summary

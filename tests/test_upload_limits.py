@@ -22,9 +22,39 @@ class TestUploadLimitsAndDeduplication(unittest.TestCase):
         app.dependency_overrides[get_current_user] = lambda: cls.mock_user
         app.dependency_overrides[get_current_active_user] = lambda: cls.mock_user
 
+        # Ensure mock user exists in DB to satisfy foreign key constraints if DB is active
+        from db.session import is_db_connected, get_db_session
+        from db.models import User
+        if is_db_connected():
+            try:
+                with get_db_session() as s:
+                    user = s.query(User).filter(User.id == cls.mock_user["id"]).first()
+                    if not user:
+                        user = User(
+                            id=cls.mock_user["id"],
+                            email=cls.mock_user["email"],
+                            hashed_password="mock_hashed_password",
+                            full_name="Mock Tester",
+                            role="user",
+                            is_active=True,
+                        )
+                        s.add(user)
+                        s.commit()
+            except Exception:
+                pass
+
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        from db.session import is_db_connected, get_db_session
+        from db.models import User
+        if is_db_connected():
+            try:
+                with get_db_session() as s:
+                    s.query(User).filter(User.id == cls.mock_user["id"]).delete()
+                    s.commit()
+            except Exception:
+                pass
 
     def test_upload_size_limit_rejection(self):
         from core.projects import create_project, delete_project

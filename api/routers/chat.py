@@ -38,7 +38,7 @@ def chat_with_project(
     payload: ChatRequest = ...,
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -110,7 +110,7 @@ def list_project_conversations(
     project_id: str = Path(..., description="Project workspace ID"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -145,7 +145,7 @@ def get_conversation_details(
     conversation_id: str = Path(..., description="Conversation ID"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -173,7 +173,7 @@ def rename_conversation(
     payload: RenameChatRequest = ...,
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -200,7 +200,7 @@ def remove_conversation(
     conversation_id: str = Path(..., description="Conversation ID"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

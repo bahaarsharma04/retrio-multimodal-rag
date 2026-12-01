@@ -141,10 +141,61 @@ def index_chunks(
         texts_to_embed.append(body)
         chunk_metadata_list.append(metadata)
 
-    # 2. Generate embeddings
-    raw_embeddings = embedding_fn.embed_documents(texts_to_embed)
+    # 2. Check PostgreSQL once for existing identical embeddings (avoid redundant OpenAI API calls)
+    new_hashes = list({m["content_hash"] for m in chunk_metadata_list if m.get("content_hash")})
+    cached_by_id: Dict[str, Tuple[str, List[float]]] = {}
+    cached_by_hash: Dict[str, Tuple[str, List[float]]] = {}
 
-    # 3. Store into PostgreSQL (pgvector)
+    with get_db_session() as s:
+        existing_rows = (
+            s.query(
+                DBDocumentChunk.id,
+                DBDocumentChunk.content_hash,
+                DBDocumentChunk.indexed_text,
+                DBDocumentChunk.embedding,
+            )
+            .filter(
+                DBDocumentChunk.project_id == project_id,
+                DBDocumentChunk.embedding.isnot(None),
+                (DBDocumentChunk.id.in_(new_ids)) | (DBDocumentChunk.content_hash.in_(new_hashes)),
+            )
+            .all()
+        )
+        for r_id, r_hash, r_idx_txt, r_emb in existing_rows:
+            if r_emb is not None:
+                emb_list = [float(x) for x in r_emb]
+                cached_by_id[r_id] = (r_idx_txt or "", emb_list)
+                if r_hash and r_hash not in cached_by_hash:
+                    cached_by_hash[r_hash] = (r_idx_txt or "", emb_list)
+
+    raw_embeddings: List[Optional[List[float]]] = [None] * len(chunks)
+    missing_indices: List[int] = []
+    reused_count = 0
+
+    for idx, (body, meta) in enumerate(zip(texts_to_embed, chunk_metadata_list)):
+        cid = meta["chunk_id"]
+        chash = meta["content_hash"]
+        reused_emb = None
+
+        if cid in cached_by_id and cached_by_id[cid][0] == body:
+            reused_emb = cached_by_id[cid][1]
+        elif chash in cached_by_hash and cached_by_hash[chash][0] == body:
+            reused_emb = cached_by_hash[chash][1]
+
+        if reused_emb is not None:
+            raw_embeddings[idx] = reused_emb
+            reused_count += 1
+        else:
+            missing_indices.append(idx)
+
+    # 3. Generate embeddings ONLY for uncached/changed chunks
+    if missing_indices:
+        missing_texts = [texts_to_embed[i] for i in missing_indices]
+        computed_embeddings = embedding_fn.embed_documents(missing_texts)
+        for idx, emb in zip(missing_indices, computed_embeddings):
+            raw_embeddings[idx] = emb
+
+    # 4. Bulk upsert into PostgreSQL (pgvector) with a single lookup query (no N+1 SELECTs)
     with get_db_session() as s:
         # Ensure Project exists
         proj = s.query(DBProject).filter(DBProject.id == project_id).first()
@@ -174,15 +225,29 @@ def index_chunks(
             doc.ingestion_status = "completed"
 
         # Delete obsolete chunks for this document
-        s.query(DBDocumentChunk).filter(
-            DBDocumentChunk.document_id == doc.id,
-            ~DBDocumentChunk.id.in_(new_ids)
-        ).delete(synchronize_session=False)
+        deleted_count = (
+            s.query(DBDocumentChunk)
+            .filter(
+                DBDocumentChunk.document_id == doc.id,
+                ~DBDocumentChunk.id.in_(new_ids),
+            )
+            .delete(synchronize_session=False)
+        )
 
-        # Upsert all chunks with embeddings
+        # Prefetch existing rows in ONE bulk query
+        existing_chunks = (
+            s.query(DBDocumentChunk)
+            .filter(
+                (DBDocumentChunk.document_id == doc.id) | (DBDocumentChunk.id.in_(new_ids))
+            )
+            .all()
+        )
+        existing_by_id = {c.id: c for c in existing_chunks}
+        new_db_chunks: List[DBDocumentChunk] = []
+
         for idx, (chunk, meta, emb) in enumerate(zip(chunks, chunk_metadata_list, raw_embeddings)):
             cid = meta["chunk_id"]
-            db_chunk = s.query(DBDocumentChunk).filter(DBDocumentChunk.id == cid).first()
+            db_chunk = existing_by_id.get(cid)
             p_raw = chunk.get("page_range") or chunk.get("page_number") or 1
             if isinstance(p_raw, list):
                 pages = [int(x) for x in p_raw if str(x).isdigit()] or [1]
@@ -192,7 +257,7 @@ def index_chunks(
                 pages = [int(p_raw)] if str(p_raw).isdigit() else [1]
 
             if not db_chunk:
-                db_chunk = DBDocumentChunk(
+                new_db_chunks.append(DBDocumentChunk(
                     id=cid,
                     document_id=doc.id,
                     project_id=project_id,
@@ -210,9 +275,9 @@ def index_chunks(
                     content_hash=meta["content_hash"],
                     char_count=meta["char_count"],
                     embedding=emb,
-                )
-                s.add(db_chunk)
+                ))
             else:
+                db_chunk.chunk_index = idx + 1
                 db_chunk.title = meta["title"]
                 db_chunk.section = meta["section"]
                 db_chunk.part_index = meta["part_index"]
@@ -229,20 +294,23 @@ def index_chunks(
             if progress_callback:
                 progress_callback(idx + 1, len(chunks))
 
+        if new_db_chunks:
+            s.add_all(new_db_chunks)
         s.commit()
         total_pg_vectors = s.query(DBDocumentChunk).filter(DBDocumentChunk.project_id == project_id).count()
 
     elapsed_ms = (time.perf_counter() - t0) * 1000
     embedding_logger.info(
         f"EMBED_COMPLETE | Project: {project_id} | File: '{filename}' | Primary Engine: PostgreSQL (pgvector) | "
-        f"Stored Vectors: {len(chunks)} | Total In Database: {total_pg_vectors} | Elapsed: {elapsed_ms:.1f}ms"
+        f"Stored Vectors: {len(chunks)} (New: {len(missing_indices)}, Reused: {reused_count}) | "
+        f"Total In Database: {total_pg_vectors} | Elapsed: {elapsed_ms:.1f}ms"
     )
 
     return {
         "total_vectors_stored": total_pg_vectors,
-        "new_vectors_added": len(chunks),
-        "reused_vectors": 0,
-        "old_vectors_deleted": 0,
+        "new_vectors_added": len(missing_indices),
+        "reused_vectors": reused_count,
+        "old_vectors_deleted": deleted_count,
         "chunk_ids": new_ids,
         "collection_name": f"project_{project_id}",
         "database_engine": "PostgreSQL (pgvector)",

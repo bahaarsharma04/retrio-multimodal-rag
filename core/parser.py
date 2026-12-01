@@ -79,25 +79,84 @@ def clean_text_artifacts(text: str) -> str:
     return text.strip()
 
 
-def extract_pdf_pages_layout(file_path: Path) -> List[Tuple[int, str]]:
+def _format_pdf_table_element(raw_table: List[List[Any]], page_no: int, filename: str) -> Optional[Dict[str, Any]]:
+    """Normalizes a raw pdfplumber table grid into a clean Markdown table element."""
+    if not raw_table or len(raw_table) < 2:
+        return None
+    cleaned_grid = []
+    for row in raw_table:
+        clean_row = [" ".join(str(cell or "").split()).strip() for cell in row]
+        if any(clean_row):
+            cleaned_grid.append(clean_row)
+    if len(cleaned_grid) < 2:
+        return None
+
+    # Handle multi-row headers (e.g. top row category spanning sub-headers)
+    header_row = cleaned_grid[0]
+    data_rows = cleaned_grid[1:]
+    if len(cleaned_grid) >= 3 and any(not c for c in header_row):
+        sub_header = cleaned_grid[1]
+        merged_header = []
+        last_top = ""
+        for top, sub in zip(header_row, sub_header):
+            if top:
+                last_top = top
+            col = f"{last_top}: {sub}" if (last_top and sub and last_top != sub) else (top or sub or "Column")
+            merged_header.append(col)
+        header_row = merged_header
+        data_rows = cleaned_grid[2:]
+
+    # Clean OCR artifacts in cell data
+    for row in data_rows:
+        for i_col, val in enumerate(row):
+            row[i_col] = val.replace("or stad XII", "or XII").replace("or stad\nXII", "or XII")
+
+    num_cols = len(header_row)
+    header_line = "| " + " | ".join(header_row) + " |"
+    sep_line = "| " + " | ".join(["---"] * num_cols) + " |"
+    rows_lines = ["| " + " | ".join(r) + " |" for r in data_rows]
+    md_table = "\n".join([header_line, sep_line] + rows_lines)
+
+    return {
+        "type": "table",
+        "element_class": "Table",
+        "text": f"Table (Page {page_no}):\n\n{md_table}",
+        "metadata": {
+            "page_number": page_no,
+            "filename": filename,
+            "rows": len(data_rows),
+            "columns": header_row,
+            "text_as_html": None,
+        }
+    }
+
+
+def extract_pdf_layout_and_tables(file_path: Path) -> Tuple[List[Tuple[int, str]], List[Dict[str, Any]], List[int]]:
     """
-    Extracts text per page from a PDF with column-aware layout detection.
-    
-    If a page is detected as two-column, it extracts content in natural human reading order:
-      1. Top spanning headers/titles
-      2. Left column (top-to-bottom)
-      3. Right column (top-to-bottom)
-      4. Bottom spanning footers/captions
-      
-    For single-column pages, standard layout order is preserved.
-    Tables detected by pdfplumber have their bounding boxes excluded from narrative text
-    so table rows are not duplicated as fragmented prose.
+    Single-pass PDF parser combining column-aware layout extraction and table extraction
+    in ONE pdfplumber.open() pass.
+    Also records sparse pages (< 100 text chars) so image fallback skips re-scanning text-rich PDFs.
     """
     page_texts: List[Tuple[int, str]] = []
+    table_elements: List[Dict[str, Any]] = []
+    sparse_pages: List[int] = []
+
     with pdfplumber.open(file_path) as pdf:
         for page_idx, page in enumerate(pdf.pages):
             page_no = page_idx + 1
-            table_bboxes = [t.bbox for t in page.find_tables()] if hasattr(page, "find_tables") else []
+            found_tables = page.find_tables() if hasattr(page, "find_tables") else []
+            table_bboxes = [t.bbox for t in found_tables]
+
+            # Extract structured tables directly from already-detected table regions
+            for t in found_tables:
+                try:
+                    raw_tbl = t.extract()
+                    el = _format_pdf_table_element(raw_tbl, page_no, file_path.name)
+                    if el:
+                        table_elements.append(el)
+                except Exception:
+                    continue
+
             raw_words = page.extract_words(x_tolerance=1.5) or []
             words = []
             for w in raw_words:
@@ -117,9 +176,12 @@ def extract_pdf_pages_layout(file_path: Path) -> List[Tuple[int, str]]:
                 w_clean = dict(w)
                 w_clean["text"] = w_text
                 words.append(w_clean)
+
             if not words or len(words) < 15:
                 raw = page.extract_text(x_tolerance=1.5) or ""
                 cleaned = clean_text_artifacts(raw)
+                if len(cleaned) < 100:
+                    sparse_pages.append(page_no)
                 if cleaned:
                     page_texts.append((page_no, cleaned))
                 continue
@@ -140,6 +202,8 @@ def extract_pdf_pages_layout(file_path: Path) -> List[Tuple[int, str]]:
             if not is_two_col:
                 raw = page.extract_text(x_tolerance=1.5) or ""
                 cleaned = clean_text_artifacts(raw)
+                if len(cleaned) < 100:
+                    sparse_pages.append(page_no)
                 if cleaned:
                     page_texts.append((page_no, cleaned))
                 continue
@@ -278,9 +342,17 @@ def extract_pdf_pages_layout(file_path: Path) -> List[Tuple[int, str]]:
                 parts.append(clean_text_artifacts(words_to_str(f_w)))
 
             combined = "\n\n".join(parts)
+            if len(combined.strip()) < 100:
+                sparse_pages.append(page_no)
             if combined.strip():
                 page_texts.append((page_no, combined))
 
+    return page_texts, table_elements, sparse_pages
+
+
+def extract_pdf_pages_layout(file_path: Path) -> List[Tuple[int, str]]:
+    """Backwards-compatible wrapper returning page layout texts."""
+    page_texts, _, _ = extract_pdf_layout_and_tables(file_path)
     return page_texts
 
 
@@ -575,60 +647,18 @@ def extract_pdf_tables(file_path: Path) -> List[Dict[str, Any]]:
                 page_no = page_idx + 1
                 tables = page.extract_tables() or []
                 for table in tables:
-                    if not table or len(table) < 2:
-                        continue
-                    cleaned_grid = []
-                    for row in table:
-                        clean_row = [" ".join(str(cell or "").split()).strip() for cell in row]
-                        if any(clean_row):
-                            cleaned_grid.append(clean_row)
-                    if len(cleaned_grid) < 2:
-                        continue
-
-                    # Handle multi-row headers (e.g. top row category spanning sub-headers)
-                    header_row = cleaned_grid[0]
-                    data_rows = cleaned_grid[1:]
-                    if len(cleaned_grid) >= 3 and any(not c for c in header_row):
-                        sub_header = cleaned_grid[1]
-                        merged_header = []
-                        last_top = ""
-                        for top, sub in zip(header_row, sub_header):
-                            if top:
-                                last_top = top
-                            col = f"{last_top}: {sub}" if (last_top and sub and last_top != sub) else (top or sub or "Column")
-                            merged_header.append(col)
-                        header_row = merged_header
-                        data_rows = cleaned_grid[2:]
-
-                    # Clean OCR artifacts in cell data
-                    for row in data_rows:
-                        for i_col, val in enumerate(row):
-                            row[i_col] = val.replace("or stad XII", "or XII").replace("or stad\nXII", "or XII")
-
-                    num_cols = len(header_row)
-                    header_line = "| " + " | ".join(header_row) + " |"
-                    sep_line = "| " + " | ".join(["---"] * num_cols) + " |"
-                    rows_lines = ["| " + " | ".join(r) + " |" for r in data_rows]
-                    md_table = "\n".join([header_line, sep_line] + rows_lines)
-
-                    table_elements.append({
-                        "type": "table",
-                        "element_class": "Table",
-                        "text": f"Table (Page {page_no}):\n\n{md_table}",
-                        "metadata": {
-                            "page_number": page_no,
-                            "filename": file_path.name,
-                            "rows": len(data_rows),
-                            "columns": header_row,
-                            "text_as_html": None,
-                        }
-                    })
+                    el = _format_pdf_table_element(table, page_no, file_path.name)
+                    if el:
+                        table_elements.append(el)
     except Exception:
         pass
     return table_elements
 
 
-def extract_pdf_embedded_images(file_path: Path) -> List[Dict[str, Any]]:
+def extract_pdf_embedded_images(
+    file_path: Path,
+    sparse_pages: Optional[List[int]] = None,
+) -> List[Dict[str, Any]]:
     """
     Extracts embedded images from PDF documents using pypdf.
     Filters out decorative icons/bullets (< 100x100) and saves substantive figures
@@ -696,30 +726,38 @@ def extract_pdf_embedded_images(file_path: Path) -> List[Dict[str, Any]]:
 
         # Fallback for scanned pages or full-page visual diagrams without raw XObject streams:
         if not image_elements:
+            # If single-pass layout already identified zero sparse pages, skip opening pdfplumber again!
+            if sparse_pages is not None and len(sparse_pages) == 0:
+                return image_elements
             try:
                 with pdfplumber.open(file_path) as pdf:
-                    for page_idx, page in enumerate(pdf.pages):
+                    target_indices = [p - 1 for p in sparse_pages] if sparse_pages is not None else range(len(pdf.pages))
+                    for page_idx in target_indices:
+                        if page_idx < 0 or page_idx >= len(pdf.pages):
+                            continue
+                        page = pdf.pages[page_idx]
                         page_no = page_idx + 1
-                        raw_txt = (page.extract_text() or "").strip()
-                        # If page has minimal text, it is likely a visual slide, diagram, or scan
-                        if len(raw_txt) < 100:
-                            img_obj = page.to_image(resolution=150)
-                            safe_name = f"{file_path.stem}_p{page_no}_rendered.png"
-                            save_path = img_dir / safe_name
-                            img_obj.save(save_path)
-                            caption = f"Diagram on Page {page_no} of {file_path.name}"
-                            image_elements.append({
-                                "type": "image",
-                                "element_class": "Image",
-                                "text": f"[{caption}]",
-                                "metadata": {
-                                    "page_number": page_no,
-                                    "filename": file_path.name,
-                                    "image_path": str(save_path),
-                                    "caption": caption,
-                                    "text_as_html": None,
-                                }
-                            })
+                        if sparse_pages is None:
+                            raw_txt = (page.extract_text() or "").strip()
+                            if len(raw_txt) >= 100:
+                                continue
+                        img_obj = page.to_image(resolution=150)
+                        safe_name = f"{file_path.stem}_p{page_no}_rendered.png"
+                        save_path = img_dir / safe_name
+                        img_obj.save(save_path)
+                        caption = f"Diagram on Page {page_no} of {file_path.name}"
+                        image_elements.append({
+                            "type": "image",
+                            "element_class": "Image",
+                            "text": f"[{caption}]",
+                            "metadata": {
+                                "page_number": page_no,
+                                "filename": file_path.name,
+                                "image_path": str(save_path),
+                                "caption": caption,
+                                "text_as_html": None,
+                            }
+                        })
             except Exception:
                 pass
     except Exception:
@@ -754,8 +792,9 @@ def parse_document(file_path: str | Path) -> Tuple[List[Dict[str, Any]], Dict[st
     if extension == ".csv":
         parsed_elements = parse_csv_file(path)
     elif extension == ".pdf":
+        sparse_pages: Optional[List[int]] = None
         try:
-            pages_layout = extract_pdf_pages_layout(path)
+            pages_layout, extra_tables, sparse_pages = extract_pdf_layout_and_tables(path)
             for page_no, page_text in pages_layout:
                 page_els = partition_text(text=page_text)
                 for el in page_els:
@@ -773,9 +812,9 @@ def parse_document(file_path: str | Path) -> Tuple[List[Dict[str, Any]], Dict[st
                 )
             except Exception:
                 raw_elements = []
+            extra_tables = extract_pdf_tables(path)
 
-        extra_tables = extract_pdf_tables(path)
-        extra_images = extract_pdf_embedded_images(path)
+        extra_images = extract_pdf_embedded_images(path, sparse_pages=sparse_pages)
     elif extension in [".docx", ".doc"]:
         raw_elements = partition_docx(
             filename=str(path),

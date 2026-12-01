@@ -2,19 +2,25 @@ import shutil
 import uuid
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, UploadFile, File, Path as FPath, Request, Depends, status, BackgroundTasks
-from typing import Dict, Any
+from typing import Dict, Any, List
 
 from core.projects import get_project
 from core.pipeline import (
     get_project_docs_dir,
     run_ingestion_pipeline,
+    run_batch_ingestion,
     load_document_pipeline_data,
     load_document_checkpoint,
     delete_source_document,
     update_document_status_in_db,
     sha256_file,
 )
-from api.schemas import DocumentUploadAsyncResponse, DocumentStatusResponse
+from api.schemas import (
+    DocumentUploadAsyncResponse,
+    DocumentStatusResponse,
+    BatchDocumentUploadResponse,
+    BatchDocumentItemResponse,
+)
 from core.limiter import limiter
 from api.deps import get_current_active_user
 from core.config import MAX_UPLOAD_SIZE_BYTES, MAX_UPLOAD_SIZE_MB
@@ -73,7 +79,7 @@ def list_project_documents(
     project_id: str = FPath(..., description="Project workspace ID"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -109,7 +115,7 @@ async def upload_document(
     file: UploadFile = File(..., description="Document file (.pdf, .docx, .csv, .txt, .md)"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -207,6 +213,138 @@ async def upload_document(
     )
 
 
+@router.post(
+    "/batch",
+    response_model=BatchDocumentUploadResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Upload and ingest multiple documents in batch (ownership verified)",
+)
+@limiter.limit("10/minute")
+async def upload_documents_batch(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    project_id: str = FPath(..., description="Project workspace ID"),
+    files: List[UploadFile] = File(..., description="List of document files (.pdf, .docx, .csv, .txt, .md)"),
+    current_user: Dict[str, Any] = Depends(get_current_active_user),
+):
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
+    if not project:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Project with ID '{project_id}' not found.",
+        )
+
+    if not files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No files provided in batch upload request.",
+        )
+
+    if len(files) > 50:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Batch limit exceeded. Maximum 50 files allowed per batch upload.",
+        )
+
+    docs_dir = get_project_docs_dir(project_id)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    items: List[BatchDocumentItemResponse] = []
+    valid_paths: List[Path] = []
+
+    for file_obj in files:
+        safe_filename = Path(file_obj.filename).name
+        ext = Path(safe_filename).suffix.lower()
+
+        if ext not in ALLOWED_EXTENSIONS:
+            items.append(BatchDocumentItemResponse(
+                filename=safe_filename,
+                status="rejected",
+                error=f"Unsupported file format '{ext}'. Allowed: {list(ALLOWED_EXTENSIONS)}",
+            ))
+            continue
+
+        storage_id = uuid.uuid4().hex[:12]
+        stored_filename = f"{storage_id}_{safe_filename}"
+        dest_path = docs_dir / stored_filename
+
+        chunk_size = 1024 * 1024  # 1MB
+        total_bytes = 0
+        file_valid = True
+        err_msg = None
+
+        try:
+            with open(dest_path, "wb") as buffer:
+                while True:
+                    chunk = await file_obj.read(chunk_size)
+                    if not chunk:
+                        break
+                    if total_bytes == 0:
+                        validate_file_content_signature(chunk[:4096], ext)
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_UPLOAD_SIZE_BYTES:
+                        file_valid = False
+                        err_msg = f"File exceeds maximum allowed upload size of {MAX_UPLOAD_SIZE_MB}MB."
+                        break
+                    buffer.write(chunk)
+        except HTTPException as he:
+            file_valid = False
+            err_msg = he.detail
+        except Exception as e:
+            file_valid = False
+            err_msg = str(e)
+
+        if not file_valid:
+            if dest_path.exists():
+                dest_path.unlink()
+            items.append(BatchDocumentItemResponse(
+                filename=safe_filename,
+                status="rejected",
+                error=err_msg,
+            ))
+            continue
+
+        file_hash = sha256_file(dest_path)
+        doc_id = update_document_status_in_db(
+            project_id=project_id,
+            filename=safe_filename,
+            file_path=dest_path,
+            document_hash=file_hash,
+            status="processing",
+            user_id=current_user["id"],
+        )
+
+        valid_paths.append(dest_path)
+        items.append(BatchDocumentItemResponse(
+            filename=safe_filename,
+            status="accepted",
+            document_id=doc_id,
+        ))
+
+    # If at least one file was accepted, enqueue background batch ingestion worker
+    if valid_paths:
+        background_tasks.add_task(
+            run_batch_ingestion,
+            project_id=project_id,
+            file_paths=valid_paths,
+            max_workers=2,
+            restart=True,
+            user_id=current_user["id"],
+        )
+
+    accepted_count = sum(1 for item in items if item.status == "accepted")
+    rejected_count = sum(1 for item in items if item.status == "rejected")
+
+    return BatchDocumentUploadResponse(
+        message=f"Batch processed: {accepted_count} accepted, {rejected_count} rejected.",
+        project_id=project_id,
+        total_files=len(files),
+        accepted_files=accepted_count,
+        rejected_files=rejected_count,
+        files=items,
+    )
+
+
 @router.get(
     "/{filename}/status",
     response_model=DocumentStatusResponse,
@@ -219,7 +357,7 @@ def get_document_status(
     filename: str = FPath(..., description="Filename including extension"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -291,7 +429,7 @@ def get_pipeline_telemetry(
     filename: str = FPath(..., description="Filename including extension"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -316,7 +454,7 @@ def delete_document(
     filename: str = FPath(..., description="Filename including extension"),
     current_user: Dict[str, Any] = Depends(get_current_active_user),
 ):
-    project = get_project(project_id, owner_id=current_user["id"])
+    project = get_project(project_id, owner_id=current_user["id"], is_admin=(current_user.get("role") == "admin"))
     if not project:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

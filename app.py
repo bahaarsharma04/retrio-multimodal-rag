@@ -1,5 +1,8 @@
+import queue
 import re
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 import streamlit as st
 
 from core.projects import (
@@ -7,10 +10,14 @@ from core.projects import (
     create_project,
     get_project,
     delete_project,
-    get_master_compliance_project_id,
+    list_available_templates,
+    get_linked_master_documents,
+    format_template_label,
+    normalize_template_slug,
 )
 from core.pipeline import (
     run_ingestion_pipeline,
+    run_batch_ingestion,
     load_document_pipeline_data,
     get_project_docs_dir,
     get_interrupted_documents,
@@ -39,15 +46,15 @@ st.set_page_config(
 # ----------------- Sleek Dark Theme Custom CSS -----------------
 st.markdown("""
 <style>
-    /* 1. Eliminate Streamlit top empty gap and lock root viewport */
+    /* 1. Eliminate Streamlit top empty gap; allow vertical scroll by default (home view locks viewport separately) */
     html, body, .stApp, [data-testid="stAppViewContainer"], section.main, .main, [data-testid="stMain"] {
-        overflow: hidden !important;
-        height: 100vh !important;
-        max-height: 100vh !important;
+        overflow-x: hidden !important;
+        overflow-y: auto !important;
+        min-height: 100vh !important;
     }
     .block-container {
         padding-top: 1rem !important;
-        padding-bottom: 0rem !important;
+        padding-bottom: 1rem !important;
         padding-left: 1.5rem !important;
         padding-right: 1.5rem !important;
         max-width: 100% !important;
@@ -227,9 +234,11 @@ if "selected_chunk_id" not in st.session_state:
 @st.dialog("📂 Choose Project")
 def choose_project_dialog():
     st.caption("Select an existing knowledge base workspace")
-    user_id = st.session_state.current_user["id"] if st.session_state.get("current_user") else None
+    current_user = st.session_state.get("current_user") or {}
+    user_id = current_user.get("id")
+    is_admin = (current_user.get("role") == "admin")
 
-    projects = list_projects(owner_id=user_id)
+    projects = list_projects(owner_id=user_id, is_admin=is_admin)
     if not projects:
         st.info("No projects found.")
         if st.button("Close"):
@@ -243,6 +252,7 @@ def choose_project_dialog():
             p for p in projects
             if s_low in p.get("name", "").lower()
             or s_low in (p.get("description") or "").lower()
+            or s_low in (p.get("template_type") or "").lower()
         ]
     else:
         filtered = projects
@@ -250,10 +260,16 @@ def choose_project_dialog():
     for p in filtered:
         p_id = p.get("id")
         is_current = (p_id == st.session_state.active_project_id)
+        is_master = bool(p.get("is_master_template"))
         col_info, col_act, col_del = st.columns([6, 2.5, 1.5])
         with col_info:
-            st.markdown(f"**{p.get('name')}**")
-            st.caption(f"{p.get('created_at')} • {p.get('description', '')[:35]}")
+            title_prefix = "🌟 " if is_master else ""
+            st.markdown(f"**{title_prefix}{p.get('name')}**")
+            if is_master:
+                tpl_lbl = format_template_label(p.get("template_type", "default"))
+                st.caption(f"Master Template ({tpl_lbl}) • {p.get('created_at')}")
+            else:
+                st.caption(f"{p.get('created_at')} • {p.get('description', '')[:35]}")
         with col_act:
             if is_current:
                 st.button("Active", disabled=True, key=f"active_{p_id}", use_container_width=True)
@@ -274,8 +290,8 @@ def choose_project_dialog():
                     st.rerun()
         with col_del:
             if st.button("🗑️", key=f"del_{p_id}", help=f"Delete project '{p.get('name')}'", use_container_width=True):
-                delete_project(p_id, owner_id=user_id)
-                remaining = [proj for proj in list_projects(owner_id=user_id) if proj.get("id") != p_id]
+                delete_project(p_id, owner_id=user_id, is_admin=is_admin)
+                remaining = [proj for proj in list_projects(owner_id=user_id, is_admin=is_admin) if proj.get("id") != p_id]
                 if st.session_state.active_project_id == p_id:
                     if remaining:
                         new_active = remaining[0]["id"]
@@ -304,32 +320,61 @@ def new_project_dialog():
     p_name = st.text_input("Project Name *", placeholder="e.g., Research Analysis, GenAI Team...")
     p_desc = st.text_area("Description (optional)", placeholder="What will this project be about?")
 
-    # Knowledge Base Template Dropdown
-    template_choice = st.selectbox(
-        "Knowledge Base Template",
-        options=["Default", "Auditzo Compliance"],
-        index=0,
-        help="Select 'Default' for a clean project, or 'Auditzo Compliance' to include master compliance knowledge."
-    )
-    template_type = "auditzo_compliance" if template_choice == "Auditzo Compliance" else "default"
-
     user = st.session_state.get("current_user") or {}
     user_id = user.get("id")
-    user_email = user.get("email", "")
-    is_admin = (user_email == "adminzestminds@gmail.com" or user.get("role") == "admin")
+    is_admin = (user.get("role") == "admin")
+
+    available_templates = list_available_templates()
 
     is_master_template = False
     if is_admin:
         is_master_template = st.checkbox(
             "🌟 Mark as Master Template Project",
             value=False,
-            help="Check this if this project will serve as the shared master source (e.g. Master Compliance, Master Teacher, etc.)."
+            help="Admin only: Documents uploaded here will be shared (read-only) with users who choose this template."
         )
+
+    template_type = "default"
+    if is_master_template:
+        existing_labels = [t["label"] for t in available_templates]
+        mode_opts = ["Create New Template"] + ([f"Add to Existing Template"] if existing_labels else [])
+        tpl_mode = st.radio("Template Assignment", options=mode_opts, horizontal=True)
+        if tpl_mode == "Create New Template":
+            new_tpl_name = st.text_input(
+                "Template Name *",
+                placeholder="e.g., Compliance, HR Policies, HIPAA Healthcare...",
+                help="Users will see this template name when creating new projects."
+            )
+            template_type = normalize_template_slug(new_tpl_name or p_name)
+        else:
+            sel_existing = st.selectbox("Select Existing Template", options=existing_labels)
+            matched = next((t for t in available_templates if t["label"] == sel_existing), None)
+            template_type = matched["template_type"] if matched else "default"
+    else:
+        # Dynamic dropdown of admin-created templates for all users
+        tpl_options = [("Default (Blank Project)", "default")]
+        for t in available_templates:
+            doc_cnt = t.get("doc_count", 0)
+            suffix = f" ({doc_cnt} shared doc{'s' if doc_cnt != 1 else ''})" if doc_cnt > 0 else " (No docs yet)"
+            tpl_options.append((f"{t['label']}{suffix}", t["template_type"]))
+
+        choice_labels = [lbl for lbl, _ in tpl_options]
+        selected_lbl = st.selectbox(
+            "Knowledge Base Template",
+            options=choice_labels,
+            index=0,
+            help="Select 'Default' for a clean project, or choose an admin template to include its shared knowledge base."
+        )
+        template_type = dict(tpl_options).get(selected_lbl, "default")
 
     col_create, col_cancel = st.columns([1, 1])
     with col_create:
         if st.button("Create Project", type="primary", use_container_width=True):
-            if p_name.strip():
+            if not p_name.strip():
+                st.warning("Please provide a project name.")
+            elif is_master_template and template_type == "default":
+                st.warning("Please provide a valid Template Name (cannot be 'default').")
+            else:
                 new_proj = create_project(
                     p_name.strip(),
                     p_desc.strip(),
@@ -343,8 +388,6 @@ def new_project_dialog():
                 st.session_state.messages = []
                 st.session_state.inspecting_document = None
                 st.rerun()
-            else:
-                st.warning("Please provide a project name.")
     with col_cancel:
         if st.button("Cancel", use_container_width=True):
             st.rerun()
@@ -609,10 +652,12 @@ def render_retrio_home(project_id: str):
             reconcile_project_documents(project_id)
         except Exception:
             pass
-    user_id = st.session_state.current_user["id"] if st.session_state.get("current_user") else None
-    project = get_project(project_id, owner_id=user_id) if project_id else None
+    current_user = st.session_state.get("current_user") or {}
+    user_id = current_user.get("id")
+    is_admin = (current_user.get("role") == "admin")
+    project = get_project(project_id, owner_id=user_id, is_admin=is_admin) if project_id else None
     if not project:
-        all_projs = list_projects(owner_id=user_id)
+        all_projs = list_projects(owner_id=user_id, is_admin=is_admin)
         if all_projs:
             st.session_state.active_project_id = all_projs[0]["id"]
             project = all_projs[0]
@@ -647,6 +692,13 @@ def render_retrio_home(project_id: str):
             overflow: hidden !important;
             height: 100vh !important;
             max-height: 100vh !important;
+        }
+        .block-container {
+            padding-top: 1rem !important;
+            padding-bottom: 0rem !important;
+            padding-left: 1.5rem !important;
+            padding-right: 1.5rem !important;
+            max-width: 100% !important;
         }
     </style>
     """, unsafe_allow_html=True)
@@ -831,35 +883,114 @@ def render_retrio_home(project_id: str):
         st.markdown("<div style='font-size:18px; font-weight:700;'>📚 Knowledge base</div>", unsafe_allow_html=True)
         st.caption("Documents uploaded here belong to this project.")
 
-        # Section: Add Sources
+        # Section: Add Sources (Multi-file enabled)
         st.markdown("##### Add sources")
-        uploaded_file = st.file_uploader(
-            "Drop files or click to upload",
+        uploaded_files = st.file_uploader(
+            "Drop files or click to upload (multiple files supported)",
             type=["pdf", "docx", "csv", "txt", "md"],
+            accept_multiple_files=True,
             label_visibility="collapsed",
-            help="PDF, DOCX, CSV, TXT (Max 50MB)"
+            help="Upload one or multiple PDF, DOCX, CSV, TXT, or MD documents (Max 50MB per file)"
         )
 
-        if uploaded_file is not None:
-            upload_token = f"{project_id}_{uploaded_file.name}_{uploaded_file.size}"
-            if st.session_state.get("last_uploaded_token") != upload_token:
+        if uploaded_files:
+            batch_token = f"{project_id}_" + "_".join([f"{f.name}_{f.size}" for f in uploaded_files])
+            if st.session_state.get("last_uploaded_token") != batch_token:
                 save_dir = get_project_docs_dir(project_id)
-                saved_file_path = save_dir / uploaded_file.name
+                saved_paths = []
 
-                with open(saved_file_path, "wb") as f:
-                    f.write(uploaded_file.getbuffer())
+                for f in uploaded_files:
+                    saved_file_path = save_dir / f.name
+                    with open(saved_file_path, "wb") as out:
+                        out.write(f.getbuffer())
+                    saved_paths.append(saved_file_path)
 
-                progress_bar = st.progress(0, text="Initializing ingestion pipeline...")
-                def on_step_progress(stage_name, step, total):
-                    pct = int((step / total) * 100)
-                    progress_bar.progress(pct, text=f"Executing {stage_name} ({step}/{total})...")
+                total_files_count = len(saved_paths)
+                overall_progress = st.progress(0, text=f"Preparing batch ingestion (0/{total_files_count})...")
 
-                with st.spinner(f"Ingesting `{uploaded_file.name}`..."):
-                    run_ingestion_pipeline(project_id, saved_file_path, progress_callback=on_step_progress, restart=True)
-                    st.session_state.last_uploaded_token = upload_token
-                    progress_bar.progress(100, text="Ingestion completed successfully!")
-                    st.success(f"`{uploaded_file.name}` indexed into PostgreSQL (pgvector)!")
-                    st.session_state.inspecting_document = uploaded_file.name
+                # Per-document live 4-stage status slots inside a clean scrollable container
+                doc_slots = {}
+                doc_progress_map = {p.name: 0.0 for p in saved_paths}
+                status_box_height = min(240, max(76, 68 * total_files_count))
+                with st.container(height=status_box_height):
+                    for spath in saved_paths:
+                        st.markdown(f"<div style='font-size:12px; font-weight:600; margin-bottom:2px;'>📄 {spath.name}</div>", unsafe_allow_html=True)
+                        doc_slots[spath.name] = st.progress(0, text="🕒 Queued...")
+
+                event_queue: "queue.Queue[dict]" = queue.Queue()
+
+                def _run_batch_bg():
+                    return run_batch_ingestion(
+                        project_id=project_id,
+                        file_paths=saved_paths,
+                        max_workers=3,
+                        progress_callback=event_queue.put,
+                        restart=False,
+                        user_id=user_id,
+                    )
+
+                with st.spinner(f"Ingesting {total_files_count} document(s)..."):
+                    with ThreadPoolExecutor(max_workers=1) as bg_exec:
+                        batch_future = bg_exec.submit(_run_batch_bg)
+
+                        while not batch_future.done() or not event_queue.empty():
+                            updated = False
+                            while not event_queue.empty():
+                                ev = event_queue.get_nowait()
+                                updated = True
+                                ev_type = ev.get("event", "")
+                                fname = ev.get("current_file", "")
+
+                                if ev_type == "stage_update" and fname in doc_slots:
+                                    step = int(ev.get("step", 1))
+                                    total_steps = int(ev.get("total_steps", 4)) or 4
+                                    stage_name = ev.get("stage", "Processing")
+                                    doc_pct = min(99, int(((step - 0.15) / total_steps) * 100))
+                                    doc_progress_map[fname] = doc_pct / 100.0
+                                    doc_slots[fname].progress(
+                                        max(5, doc_pct),
+                                        text=f"⚡ [{step}/{total_steps}] {stage_name}..."
+                                    )
+                                elif ev_type in ("file_complete", "") and ev.get("status") in ("completed", "failed", "skipped_unchanged"):
+                                    res = ev.get("result", {})
+                                    f_status = ev.get("status")
+                                    dur = res.get("duration_seconds", 0.0)
+                                    c_cnt = res.get("total_chunks", 0)
+                                    doc_progress_map[fname] = 1.0
+                                    if fname in doc_slots:
+                                        if f_status == "completed":
+                                            doc_slots[fname].progress(100, text=f"✔ Completed ({c_cnt} chunks • {dur}s)")
+                                        elif f_status == "skipped_unchanged":
+                                            doc_slots[fname].progress(100, text=f"⚡ Skipped (unchanged • {c_cnt} chunks)")
+                                        else:
+                                            err = (res.get("error") or "Error")[:45]
+                                            doc_slots[fname].progress(100, text=f"❌ Failed: {err}")
+
+                            if updated:
+                                completed_files = sum(1 for v in doc_progress_map.values() if v >= 1.0)
+                                avg_pct = int((sum(doc_progress_map.values()) / max(1, total_files_count)) * 100)
+                                overall_progress.progress(
+                                    min(99 if completed_files < total_files_count else 100, avg_pct),
+                                    text=f"Batch Progress: {completed_files}/{total_files_count} files completed ({avg_pct}%)"
+                                )
+
+                            if not batch_future.done():
+                                time.sleep(0.1)
+
+                        batch_summary = batch_future.result()
+
+                    st.session_state.last_uploaded_token = batch_token
+                    overall_progress.progress(100, text="Batch ingestion completed!")
+
+                    succ = batch_summary.get("successful_count", 0)
+                    failed = batch_summary.get("failed_count", 0)
+                    if failed == 0:
+                        st.success(f"✔ All {succ} document(s) successfully indexed into PostgreSQL (pgvector)!")
+                    else:
+                        st.warning(f"Batch completed: {succ} succeeded, {failed} failed.")
+
+                    if saved_paths:
+                        st.session_state.inspecting_document = saved_paths[0].name
                     st.rerun()
 
         st.markdown("---")
@@ -943,26 +1074,24 @@ def render_retrio_home(project_id: str):
                                 st.success(f"Deleted `{sfile.name}`")
                                 st.rerun()
 
-            # Linked Master Knowledge Sources (for Auditzo Compliance projects)
+            # Master Template status / Linked Master Knowledge Sources (dynamic by template_type)
             active_proj = get_project(project_id)
-            if active_proj and active_proj.get("template_type") == "auditzo_compliance":
-                master_pid = get_master_compliance_project_id()
-                if master_pid and master_pid != project_id:
-                    m_docs_dir = get_project_docs_dir(master_pid)
-                    if m_docs_dir.exists():
-                        m_files = [
-                            f for f in m_docs_dir.iterdir()
-                            if f.is_file() and not f.name.endswith(".json")
-                        ]
-                        if m_files:
-                            st.markdown("---")
-                            st.markdown(
-                                "<div style='font-size:10px; color:#58a6ff; text-transform:uppercase; font-weight:700; margin-bottom:6px;'>"
-                                "🔒 Master Knowledge Sources (Auditzo Compliance)</div>",
-                                unsafe_allow_html=True,
-                            )
-                            for mf in m_files:
-                                st.caption(f"🛡️ `{mf.name}` *(Read-only)*")
+            if active_proj and active_proj.get("is_master_template"):
+                tpl_lbl = format_template_label(active_proj.get("template_type", "default"))
+                st.markdown("---")
+                st.caption(f"🌟 **Master Template (`{tpl_lbl}`)** — Documents uploaded here are automatically shared (read-only) with users who select this template.")
+            elif active_proj and active_proj.get("template_type", "default") != "default":
+                linked_master_docs = get_linked_master_documents(project_id)
+                if linked_master_docs:
+                    tpl_lbl = format_template_label(active_proj.get("template_type"))
+                    st.markdown("---")
+                    st.markdown(
+                        f"<div style='font-size:10px; color:#58a6ff; text-transform:uppercase; font-weight:700; margin-bottom:6px;'>"
+                        f"🔒 Master Knowledge Sources ({tpl_lbl})</div>",
+                        unsafe_allow_html=True,
+                    )
+                    for mdoc in linked_master_docs:
+                        st.caption(f"🛡️ `{mdoc['filename']}` *(Read-only)*")
 
 
 # ====================================================================
@@ -970,61 +1099,159 @@ def render_retrio_home(project_id: str):
 # ====================================================================
 def render_auth_screen():
     st.markdown("""
-    <div style='text-align: center; margin-top: 50px; margin-bottom: 25px;'>
-        <div class='retrio-logo' style='font-size: 38px;'>⚡ Retrio</div>
-        <div style='color: #8b949e; font-size: 14px; margin-top: 4px;'>Enterprise Multi-Modal RAG & Knowledge Base</div>
+    <style>
+        /* Ensure auth/register screen can always scroll on short viewports & mobile devices */
+        html, body, .stApp, [data-testid="stAppViewContainer"], section.main, .main, [data-testid="stMain"] {
+            overflow-x: hidden !important;
+            overflow-y: auto !important;
+            height: auto !important;
+            min-height: 100vh !important;
+            max-height: none !important;
+        }
+
+        /* Fluid centered container replacing fixed 3-column spacer layout */
+        .block-container {
+            max-width: 480px !important;
+            width: 100% !important;
+            margin: 0 auto !important;
+            padding: clamp(1rem, 5vh, 3rem) 1.25rem 2.5rem 1.25rem !important;
+        }
+
+        .auth-hero {
+            text-align: center;
+            margin-top: clamp(0.25rem, 2vh, 1.5rem);
+            margin-bottom: clamp(1rem, 3vh, 1.75rem);
+        }
+        .auth-hero .retrio-logo {
+            font-size: clamp(30px, 6vw, 40px) !important;
+            margin-bottom: 4px;
+        }
+        .auth-subtitle {
+            color: #8b949e;
+            font-size: clamp(13px, 2.5vw, 15px);
+            line-height: 1.4;
+        }
+
+        /* Equal-width responsive tabs */
+        [data-baseweb="tab-list"] {
+            display: flex !important;
+            width: 100% !important;
+            gap: 6px;
+        }
+        [data-baseweb="tab"] {
+            flex: 1 1 0 !important;
+            justify-content: center !important;
+            min-height: 44px !important;
+            white-space: nowrap !important;
+            font-size: 14px !important;
+        }
+
+        /* Elevated dark card styling for Login & Register forms */
+        [data-testid="stForm"] {
+            background-color: #161b22 !important;
+            border: 1px solid #30363d !important;
+            border-radius: 12px !important;
+            padding: clamp(1rem, 3.5vw, 1.75rem) !important;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45) !important;
+        }
+
+        /* Touch-friendly submit buttons */
+        [data-testid="stFormSubmitButton"] button {
+            min-height: 44px !important;
+            font-weight: 600 !important;
+            margin-top: 0.25rem !important;
+        }
+
+        /* Mobile breakpoint (< 640px) */
+        @media (max-width: 640px) {
+            .block-container {
+                padding: 1rem 0.9rem 2rem 0.9rem !important;
+            }
+            [data-testid="stForm"] {
+                border-radius: 10px !important;
+                padding: 1rem !important;
+            }
+            /* Prevent iOS Safari automatic zoom on input focus */
+            [data-testid="stForm"] input {
+                font-size: 16px !important;
+                min-height: 42px !important;
+            }
+            [data-baseweb="tab"] {
+                font-size: 13px !important;
+                padding-left: 8px !important;
+                padding-right: 8px !important;
+            }
+        }
+
+        /* Short-height screens (e.g. 720p laptops / landscape mobile) */
+        @media (max-height: 740px) {
+            .block-container {
+                padding-top: 0.75rem !important;
+                padding-bottom: 1.5rem !important;
+            }
+            .auth-hero {
+                margin-top: 0.25rem;
+                margin-bottom: 0.75rem;
+            }
+        }
+    </style>
+
+    <div class='auth-hero'>
+        <div class='retrio-logo'>⚡ Retrio</div>
+        <div class='auth-subtitle'>Enterprise Multi-Modal RAG &amp; Knowledge Base</div>
     </div>
     """, unsafe_allow_html=True)
 
-    col1, col2, col3 = st.columns([1, 1.2, 1])
-    with col2:
-        auth_tab1, auth_tab2 = st.tabs(["🔒 Sign In", "✨ Register Account"])
+    auth_tab1, auth_tab2 = st.tabs(["🔒 Sign In", "✨ Register Account"])
 
-        with auth_tab1:
-            with st.form("login_form"):
-                email = st.text_input("Email", placeholder="name@company.com")
-                password = st.text_input("Password", type="password", placeholder="••••••••")
-                submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
-                if submitted:
-                    if not email.strip() or not password:
-                        st.error("Please enter email and password.")
+    with auth_tab1:
+        with st.form("login_form"):
+            email = st.text_input("Email", placeholder="name@company.com")
+            password = st.text_input("Password", type="password", placeholder="••••••••")
+            submitted = st.form_submit_button("Sign In", type="primary", use_container_width=True)
+            if submitted:
+                if not email.strip() or not password:
+                    st.error("Please enter email and password.")
+                else:
+                    user = authenticate_user(email.strip(), password)
+                    if user:
+                        token = create_access_token({"sub": user["id"], "email": user["email"], "role": user.get("role", "user")})
+                        st.session_state.current_user = user
+                        st.session_state.auth_token = token
+                        st.session_state.active_project_id = None
+                        st.session_state.messages = []
+                        st.rerun()
                     else:
-                        user = authenticate_user(email.strip(), password)
-                        if user:
-                            token = create_access_token({"sub": user["id"], "email": user["email"], "role": user.get("role", "user")})
-                            st.session_state.current_user = user
-                            st.session_state.auth_token = token
-                            st.session_state.active_project_id = None
-                            st.session_state.messages = []
-                            st.rerun()
-                        else:
-                            st.error("Invalid email or password.")
+                        st.error("Invalid email or password.")
 
-        with auth_tab2:
-            with st.form("register_form"):
-                reg_name = st.text_input("Full Name", placeholder="e.g. Alice Smith")
-                reg_email = st.text_input("Email", placeholder="name@company.com")
-                reg_password = st.text_input("Password (min 6 characters)", type="password", placeholder="••••••••")
-                reg_confirm = st.text_input("Confirm Password", type="password", placeholder="••••••••")
-                reg_submitted = st.form_submit_button("Create Account", type="primary", use_container_width=True)
-                if reg_submitted:
-                    if not reg_email.strip() or not reg_password:
-                        st.error("Please enter email and password.")
-                    elif len(reg_password) < 6:
-                        st.error("Password must be at least 6 characters.")
-                    elif reg_password != reg_confirm:
-                        st.error("Passwords do not match.")
-                    else:
-                        try:
-                            user = create_user(reg_email.strip(), reg_password, reg_name.strip())
-                            token = create_access_token({"sub": user["id"], "email": user["email"], "role": user.get("role", "user")})
-                            st.session_state.current_user = user
-                            st.session_state.auth_token = token
-                            st.session_state.active_project_id = None
-                            st.session_state.messages = []
-                            st.rerun()
-                        except Exception as e:
-                            st.error(str(e))
+    with auth_tab2:
+        with st.form("register_form"):
+            reg_name = st.text_input("Full Name", placeholder="e.g. Alice Smith")
+            reg_email = st.text_input("Email", placeholder="name@company.com")
+            reg_password = st.text_input("Password (min 6 characters)", type="password", placeholder="••••••••")
+            reg_confirm = st.text_input("Confirm Password", type="password", placeholder="••••••••")
+            reg_submitted = st.form_submit_button("Create Account", type="primary", use_container_width=True)
+            if reg_submitted:
+                email_clean = reg_email.strip().lower()
+                if not email_clean or not reg_password:
+                    st.error("Please enter email and password.")
+                elif "@" not in email_clean or "." not in email_clean:
+                    st.error("Please enter a valid email address.")
+                elif len(reg_password) < 6:
+                    st.error("Password must be at least 6 characters.")
+                elif reg_password != reg_confirm:
+                    st.error("Passwords do not match.")
+                else:
+                    try:
+                        user = create_user(email_clean, reg_password, reg_name.strip())
+                        token = create_access_token({"sub": user["id"], "email": user["email"], "role": user.get("role", "user")})
+                        st.session_state.current_user = user
+                        st.session_state.auth_token = token
+                        st.session_state.active_project_id = None
+                        st.session_state.messages = []
+                        st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
 
 
 # ====================================================================
@@ -1036,8 +1263,9 @@ def main():
         return
 
     user_id = st.session_state.current_user["id"]
+    is_admin = (st.session_state.current_user.get("role") == "admin")
     if not st.session_state.active_project_id:
-        user_projs = list_projects(owner_id=user_id)
+        user_projs = list_projects(owner_id=user_id, is_admin=is_admin)
         if user_projs:
             st.session_state.active_project_id = user_projs[0]["id"]
 
